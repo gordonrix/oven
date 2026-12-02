@@ -540,3 +540,61 @@ test('Remove all with nothing to remove asks nothing', async () => {
   await panel.removeAll();
   assert.strictEqual(dialogs.length, 0);
 });
+
+/* ------------------------------------------- folded insertion view payload -- */
+
+test('toViewPayload keeps chromatogram and ovenCoverage aligned on a folded read with insertions', () => {
+  const panel = freshPanel();
+  // Reference of 10: ACGTACGTAC.
+  // Folded read has a 2 bp leading insertion (TT) before ref 0, covers 0..2 with
+  // a 2 bp interior insertion (GG) after ref 1, and covers 8..9.
+  const refSeq = 'ACGTACGTAC';
+  panel.setReference({ name: 'plasmid', sequence: refSeq, circular: true, molecule: 'dna' });
+
+  const msaRef = '--AC--GTACGTAC';
+  const msaRead = 'TTACGGGT----AC';
+  const colOrder = 'TTACGGGTAC';
+  // Read order: AC (ref 8..9) = 0..1, TT (slot -1) = 2..3, AC (ref 0..1) = 4..5,
+  // GG (slot 1) = 6..7, GT (ref 2..3? wait ref 2..3 is GT) = 8..9.
+  const readSeq = 'ACTTACGGGT';
+  const readIndex = [2, 3, 4, 5, 6, 7, 8, 9, 0, 1];
+
+  const read = {
+    name: 'folded.ab1',
+    sequence: readSeq,
+    chromatogramData: {
+      baseCalls: readSeq.split(''),
+      qualNums: readSeq.split('').map(() => 40),
+      baseTraces: readSeq.split('').map((_, idx) => ({ aTrace: [idx], tTrace: [0], gTrace: [0], cTrace: [0] }))
+    }
+  };
+  const result = {
+    msa: { reference: msaRef, rows: [{ name: 'folded.ab1', sequence: msaRead }] },
+    tracks: [{
+      name: 'folded.ab1',
+      strand: 1,
+      rotation: 0,
+      sequence: readSeq,
+      columnOrderSequence: colOrder,
+      readIndex,
+      referenceRow: msaRef,
+      readRow: msaRead,
+      covered: [[0, 3], [8, 9]],
+      deleted: []
+    }]
+  };
+
+  const payload = panel.toViewPayload(result, [read]);
+  const track = payload.tracks[1];
+
+  assert.strictEqual(track.sequenceData.sequence, colOrder);
+  assert.strictEqual(track.alignmentData.sequence, msaRead);
+  assert.deepStrictEqual(track.sequenceData.ovenReadIndex, readIndex);
+  // Chromatogram reordered by readIndex matches columnOrderSequence base for base,
+  // including the inserted bases.
+  assert.strictEqual(track.chromatogramData.baseCalls.join(''), colOrder);
+  // Leading insertion (cols 0..1) and interior insertion (cols 4..5) are both
+  // inside ovenCoverage.covered so OVE highlights them as mismatches.
+  assert.deepStrictEqual(track.ovenCoverage.covered, [[0, 7], [12, 13]]);
+  assert.deepStrictEqual(track.ovenCoverage.deleted, []);
+});

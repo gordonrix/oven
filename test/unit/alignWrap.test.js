@@ -13,7 +13,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const { overhangsEnd, foldOntoReference, toSharedColumns, countDifferences } =
+const { overhangsEnd, foldOntoReference, foldToPair, toSharedColumns, countDifferences } =
   require('../../src/align');
 
 test('a read dangling past the end of the reference is spotted', () => {
@@ -87,4 +87,81 @@ test('a deletion that wraps the origin is still scored', () => {
   const out = countDifferences(reference, row, { covered: [[2, 7]], deleted: [[8, 1]] });
   assert.strictEqual(out.gaps, 4, 'both ends of a wrapping deletion count');
   assert.strictEqual(out.compared, 6);
+});
+
+test('a folded read keeps its insertions in column order and readIndex', () => {
+  // Reference of 10 (ACGTACGTAC). Read starts at 7 (TAC), crosses origin to
+  // 0..1 (AC), inserts GGGG after ref pos 1, and continues 2..4 (GTA).
+  const doubledRef = 'ACGTACGTAC' + 'AC----GTACGTAC';
+  const readRow    = '-------TAC' + 'ACGGGGGT------';
+  const fold = foldOntoReference(doubledRef, readRow, 10);
+
+  assert.strictEqual(fold.insertions, 4);
+  assert.deepStrictEqual(fold.covered, [[0, 3], [7, 9]]);
+  assert.deepStrictEqual(fold.deleted, []);
+  // Column order: ref 0..1 (AC), inserted (GGGG), ref 2..3 (GT), ref 7..9 (TAC).
+  assert.strictEqual(fold.sequence, 'ACGGGGGT' + 'TAC');
+  // Read order was TAC (0..2), AC (3..4), GGGG (5..8), GT (9..10).
+  assert.deepStrictEqual(fold.readIndex, [3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2]);
+
+  const pair = foldToPair(fold, 'ACGTACGTAC');
+  assert.strictEqual(pair.referenceRow, 'AC----GTACGTAC');
+  assert.strictEqual(pair.readRow,      'ACGGGGGT---TAC');
+
+  const diff = countDifferences(pair.referenceRow, pair.readRow, {
+    covered: fold.covered,
+    deleted: fold.deleted
+  });
+  assert.strictEqual(diff.substitutions, 0);
+  assert.strictEqual(diff.gaps, 4, 'the 4 inserted bases are counted as gaps');
+  assert.strictEqual(diff.mismatches, 4);
+  assert.strictEqual(diff.compared, 7);
+});
+
+test('a folded read keeps an insertion right at the origin and ignores other reads\' insertions', () => {
+  // Reference of 10 (ACGTACGTAC). Read covers 7..9 (TAC), inserts GG right at
+  // the origin junction (after ref pos 9), then covers 0..2 (ACG).
+  const doubledRef = 'ACGTACGTAC--' + 'ACGTACGTAC';
+  const readRow    = '-------TACGG' + 'ACG-------';
+  const fold = foldOntoReference(doubledRef, readRow, 10);
+
+  assert.strictEqual(fold.insertions, 2);
+  assert.deepStrictEqual(fold.covered, [[0, 2], [7, 9]]);
+  assert.deepStrictEqual(fold.deleted, []);
+  assert.strictEqual(fold.sequence, 'ACG' + 'TACGG');
+  assert.deepStrictEqual(fold.readIndex, [5, 6, 7, 0, 1, 2, 3, 4]);
+
+  const pair = foldToPair(fold, 'ACGTACGTAC');
+  assert.strictEqual(pair.referenceRow, 'ACGTACGTAC--');
+  assert.strictEqual(pair.readRow,      'ACG----TACGG');
+
+  // Another read's insertion at slot 1 (gapped in both rows) is not counted.
+  const sharedRef = 'AC---GTACGTAC--';
+  const sharedRow = 'AC---G----TACGG';
+  const diff = countDifferences(sharedRef, sharedRow, {
+    covered: fold.covered,
+    deleted: fold.deleted
+  });
+  assert.strictEqual(diff.gaps, 2, 'only this read\'s 2 inserted bases count');
+  assert.strictEqual(diff.compared, 6);
+});
+
+test('a folded read keeps a leading insertion before reference base 0', () => {
+  // Read starts in copy 2 with a 3-base 5' insertion TTT before ref pos 0.
+  const doubledRef = 'ACGTACGTAC---' + 'ACGTACGTAC';
+  const readRow    = '----------TTT' + 'ACGT------';
+  const fold = foldOntoReference(doubledRef, readRow, 10);
+
+  assert.strictEqual(fold.sequence, 'TTTACGT');
+  assert.deepStrictEqual(fold.readIndex, [0, 1, 2, 3, 4, 5, 6]);
+  const pair = foldToPair(fold, 'ACGTACGTAC');
+  assert.strictEqual(pair.referenceRow, '---ACGTACGTAC');
+  assert.strictEqual(pair.readRow,      'TTTACGT------');
+
+  const diff = countDifferences(pair.referenceRow, pair.readRow, {
+    covered: fold.covered,
+    deleted: fold.deleted
+  });
+  assert.strictEqual(diff.gaps, 3);
+  assert.strictEqual(diff.compared, 4);
 });

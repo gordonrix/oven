@@ -728,3 +728,80 @@ for (const differences of [12, 20]) {
     });
   });
 }
+
+/* ------------------------------- folded reads with insertions ------------ */
+
+const { alignmentVerdict } = require('../../media/cartShared');
+
+test('a folded read spanning the origin keeps a +GACC insertion in view and in its verdict', needsMafft, async () => {
+  /*
+   * Regression test for pBT0-191 + 009_A9_cloneE_pBT0-191: an 878 bp read
+   * spanning the circular origin of a 1686 bp plasmid with a 4 bp +GACC
+   * insertion 31 bp past the origin. Folding used to drop insertions, leaving
+   * the alignment showing 100% match with 4 skipped indices in IDX.
+   */
+  const head = 'TGGCATTGTTGCTAATACCTATAGGCTGTGAGACCAGACCAATAAAAAAC';
+  const ref = head + makeSeq(1686 - head.length, 20261201);
+  const read = ref.slice(888) + ref.slice(0, 31) + 'GACC' + ref.slice(31, 76);
+
+  const { tracks, msa } = await align(
+    { name: 'pBT0-191', sequence: ref, circular: true },
+    [{ name: '009_A9_cloneE_pBT0-191', sequence: read }]
+  );
+  const t = tracks[0];
+
+  assert.strictEqual(t.crossesOrigin, true, 'read crosses origin and is folded');
+  assert.strictEqual(msa.reference.length, ref.length + 4, '4 gap columns opened in the reference');
+  assert.strictEqual(ungap(msa.reference), ref);
+  assert.strictEqual(ungap(msa.rows[0].sequence).length, read.length, 'no read bases dropped');
+  assert.strictEqual(t.columnOrderSequence, ungap(msa.rows[0].sequence));
+  assert.strictEqual(t.readIndex.length, read.length, 'every read base indexed with no gaps in IDX');
+  assert.deepStrictEqual(
+    t.readIndex.slice().sort((a, b) => a - b),
+    [...Array(read.length).keys()]
+  );
+
+  // The 4 reference-gap columns carry the +GACC insertion.
+  let inserted = '';
+  for (let c = 0; c < msa.reference.length; c++) {
+    if (msa.reference[c] === '-') inserted += msa.rows[0].sequence[c];
+  }
+  assert.strictEqual(inserted, 'GACC');
+
+  assert.strictEqual(t.substitutions, 0);
+  assert.strictEqual(t.gaps, 4, 'the 4 inserted bases count as gaps');
+  assert.strictEqual(t.mismatches, 4);
+  assert.strictEqual(t.compared, 874);
+  assert.strictEqual(alignmentVerdict(t, ref.length), 'mismatch');
+});
+
+test('folded and unfolded reads with insertions share one MSA without cross-charging gaps', needsMafft, async () => {
+  const ref = makeSeq(1200, 20261202);
+  const foldedWithIns = ref.slice(950) + ref.slice(0, 40) + 'GACC' + ref.slice(40, 200);
+  const ordinaryWithIns = ref.slice(400, 500) + 'TTTTT' + ref.slice(500, 750);
+  const ordinaryClean = ref.slice(300, 800);
+
+  const { tracks, msa } = await align(
+    { name: 'ref', sequence: ref, circular: true },
+    [
+      { name: 'folded-ins', sequence: foldedWithIns },
+      { name: 'ordinary-ins', sequence: ordinaryWithIns },
+      { name: 'clean', sequence: ordinaryClean }
+    ]
+  );
+
+  const width = msa.reference.length;
+  assert.ok(msa.rows.every((r) => r.sequence.length === width), 'every row shares one width');
+  assert.strictEqual(ungap(msa.reference), ref);
+  assert.strictEqual(tracks[0].crossesOrigin, true);
+  assert.strictEqual(ungap(msa.rows[0].sequence).length, foldedWithIns.length);
+  assert.strictEqual(ungap(msa.rows[1].sequence), ordinaryWithIns);
+  assert.strictEqual(ungap(msa.rows[2].sequence), ordinaryClean);
+
+  assert.strictEqual(tracks[0].gaps, 4);
+  assert.strictEqual(tracks[0].mismatches, 4);
+  assert.strictEqual(tracks[1].gaps, 5);
+  assert.strictEqual(tracks[1].mismatches, 5);
+  assert.strictEqual(tracks[2].gaps, 0);
+  assert.strictEqual(tracks[2].mismatches, 0);
+});

@@ -344,8 +344,7 @@ test('a protein read is never reverse-complemented on reopening', () => {
 /* ------------------------------------------------- reads with no file -- */
 
 /*
- * A read typed or pasted in, folded across the origin, with an insertion the
- * fold drops: exactly the read a row cannot give back.
+ * A read typed or pasted in, folded across the origin, with an insertion.
  */
 async function pastedFoldedAlignment() {
   const ref = makeSeq(900, 31337);
@@ -364,37 +363,110 @@ async function pastedFoldedAlignment() {
   return { ref, read, result, fields };
 }
 
-test('a pasted read comes back whole, insertions and all', needsMafft, async () => {
+test('a pasted folded read keeps its insertions in the alignment and round-trips whole', needsMafft, async () => {
   const { ref, read, result, fields } = await pastedFoldedAlignment();
   assert.ok(result.tracks[0].crossesOrigin, 'fixture must fold, or this proves nothing');
-  assert.ok(degap(result.msa.rows[0].sequence).length < read.length, 'and the fold must drop the insertion');
+  assert.strictEqual(degap(result.msa.rows[0].sequence).length, read.length, 'the fold keeps the 4 inserted bases');
+  assert.strictEqual(result.tracks[0].gaps, 4);
+  assert.strictEqual(result.tracks[0].mismatches, 4);
 
   const text = buildStockholm(fields(read));
   assert.match(text, /^#=GS pasted SEQ /m);
   const restored = rebuild(readAlignment(text), { reference: { name: 'ref', sequence: ref }, reads: [null] });
   assert.deepStrictEqual(restored.problems, []);
-  assert.strictEqual(restored.reads[0].sequence, read, 'every base, the four the row lost included');
+  assert.strictEqual(restored.reads[0].sequence, read, 'every base, the four inserted included');
   assert.ok(!/N/.test(restored.reads[0].sequence));
   assert.deepStrictEqual(pick(restored.tracks[0]), pick(result.tracks[0]));
 });
 
-test('a pasted read saved before SEQ comes back without invented Ns, and says what it lost', needsMafft, async () => {
+test('a legacy 1.60.2 .sto with dropped folded insertions recovers them when the source is present', () => {
   /*
-   * The bug: the bases a fold dropped came back as Ns, and the next Align
-   * aligned them -- a 120-base read returned with nearly eighteen thousand
-   * gaps, and dragged the reads beside it out of place.
+   * OVEN <= 1.60.2 dropped insertions during folding, leaving a gap between
+   * consecutive IDX runs (here 798:31 and 833:45, skipping 829..832 = GACC).
+   * Reopening such a file with its source sequence on hand must splice the
+   * missing bases back into the MSA and count them as gaps.
    */
-  const { ref, read, result, fields } = await pastedFoldedAlignment();
-  const old = rebuild(readAlignment(buildStockholm(fields(null))),
-    { reference: { name: 'ref', sequence: ref }, reads: [null] });
+  const head = 'TGGCATTGTTGCTAATACCTATAGGCTGTGAGACCAGACCAATAAAAAAC';
+  const ref = head + makeSeq(1686 - head.length, 20261201);
+  const fullRead = ref.slice(888) + ref.slice(0, 31) + 'GACC' + ref.slice(31, 76);
+  const legacyRow = ref.slice(0, 76) + '-'.repeat(812) + ref.slice(888);
+  const legacyIdx = [
+    ...Array.from({ length: 31 }, (_, i) => 798 + i),
+    ...Array.from({ length: 45 }, (_, i) => 833 + i),
+    ...Array.from({ length: 798 }, (_, i) => i)
+  ];
+
+  const text = buildStockholm({
+    reference: { name: 'pBT0-191', path: '/maps/pBT0-191.gb', row: ref, circular: true },
+    reads: [{
+      name: '009_A9_cloneE_pBT0-191',
+      path: '/ab1/009_A9_cloneE_pBT0-191.ab1',
+      row: legacyRow,
+      strand: 1,
+      rotation: 0,
+      folded: true,
+      anchored: true,
+      covered: [[0, 75], [888, 1685]],
+      deleted: [],
+      readIndex: legacyIdx,
+      trim: 20
+    }],
+    meta: { tool: 'OVEN 1.60.2', alphabet: 'dna' }
+  });
+  assert.match(text, /IDX 798:31,833:45,0:798/);
+
+  const restored = rebuild(readAlignment(text), {
+    reference: { name: 'pBT0-191', sequence: ref, sequenceData: { features: [] } },
+    reads: [{ name: '009_A9_cloneE_pBT0-191', sequence: fullRead }]
+  });
+  assert.deepStrictEqual(restored.problems, []);
+  assert.strictEqual(restored.msa.reference.length, ref.length + 4);
+  assert.strictEqual(restored.msa.reference.slice(31, 35), '----');
+  assert.strictEqual(restored.msa.rows[0].sequence.slice(31, 35), 'GACC');
+  assert.strictEqual(degap(restored.msa.rows[0].sequence).length, fullRead.length);
+
+  const track = restored.tracks[0];
+  assert.strictEqual(track.columnOrderSequence.length, fullRead.length);
+  assert.strictEqual(track.readIndex.length, fullRead.length);
+  assert.strictEqual(encodeRuns(track.readIndex), '798:80,0:798');
+  assert.strictEqual(track.gaps, 4);
+  assert.strictEqual(track.mismatches, 4);
+  assert.strictEqual(track.compared, 874);
+});
+
+test('a legacy pasted read saved before SEQ comes back without invented Ns, and says what it lost', () => {
+  /*
+   * The bug: in files written by OVEN 1.59 (before SEQ existed, when folding
+   * dropped insertions), the bases a fold dropped came back as Ns, and the next
+   * Align aligned them -- a 120-base read returned with nearly eighteen
+   * thousand gaps, and dragged the reads beside it out of place.
+   */
+  const ref = makeSeq(900, 31337);
+  const fullRead = ref.slice(780) + 'GATC' + ref.slice(0, 300);   // 424 bp
+  const legacyRow = ref.slice(0, 300) + '-'.repeat(480) + ref.slice(780);
+  // Indices 120..123 (GATC) were dropped by 1.59 folding.
+  const legacyIdx = [
+    ...Array.from({ length: 300 }, (_, i) => 124 + i),
+    ...Array.from({ length: 120 }, (_, i) => i)
+  ];
+
+  const text = buildStockholm({
+    reference: { name: 'ref', row: ref, circular: true },
+    reads: [{
+      name: 'pasted', row: legacyRow, strand: 1, rotation: 0,
+      folded: true, anchored: true, covered: [[0, 299], [780, 899]], deleted: [],
+      readIndex: legacyIdx, seq: null
+    }],
+    meta: { alphabet: 'dna' }
+  });
+  const old = rebuild(readAlignment(text), { reference: { name: 'ref', sequence: ref }, reads: [null] });
 
   const got = old.reads[0].sequence;
   assert.ok(!/N/.test(got), 'no invented bases');
-  assert.strictEqual(got.length, read.length - 4);
+  assert.strictEqual(got.length, fullRead.length - 4);
   assert.strictEqual(old.problems.length, 1);
   assert.match(old.problems[0].reason, /4 of its bases/);
-  // What is drawn is unaffected: the row was always right.
-  assert.strictEqual(old.tracks[0].columnOrderSequence, result.tracks[0].columnOrderSequence);
+  assert.strictEqual(old.tracks[0].columnOrderSequence, degap(legacyRow));
 
   // Saved again, it now carries what it has, and reopens without complaint.
   const t = old.tracks[0];

@@ -20,7 +20,7 @@
  */
 'use strict';
 
-const { countDifferences, rotateString } = require('./align');
+const { countDifferences, mergeIntoShared, rotateString } = require('./align');
 const { revComp, guessMolecule } = require('../media/cartShared');
 
 /* Bumped only for a change that an older OVEN would read wrongly. */
@@ -61,11 +61,11 @@ function decodeRanges(text) {
 /**
  * Where each column's base sits in the read, as `start:length` runs.
  *
- * Only a read folded across the origin has one, and it is nearly always two
- * runs -- the piece after the origin and the piece before it -- so writing the
+ * Only a read folded across the origin has one, and it is normally two runs --
+ * the piece after the origin and the piece before it -- so writing the
  * positions out one by one would put a line of thousands of numbers in the file
- * to say something two pairs can. A run breaks wherever the read skips, which
- * is an insertion that folding dropped.
+ * to say something two pairs can. Older files (OVEN <= 1.60.2) also broke a run
+ * wherever folding had dropped an insertion.
  */
 function encodeRuns(indices) {
   if (!indices || !indices.length) return '';
@@ -211,9 +211,8 @@ function buildStockholm(spec) {
     /*
      * A read with no file behind it -- typed or pasted in, or dropped from
      * Finder, which gives bytes but no path -- has nowhere else to come back
-     * from. The row is not enough: folding drops a read's insertions, so a
-     * folded read rebuilt from its row is missing bases, and before this was
-     * written those came back as Ns that the next Align then aligned.
+     * from. Carrying `SEQ` keeps its exact input sequence beside the rows even
+     * if opened by a tool or older file that dropped inserted bases.
      */
     if (read.seq) gs(id, 'SEQ', read.seq);
   });
@@ -403,11 +402,12 @@ function fitsRow(source, read, molecule) {
  * A folded read is stored in column order, and the letters alone cannot say
  * where the origin fell -- but `IDX` can, so the read is laid back out from it.
  *
- * Any base folding dropped -- an insertion -- has nowhere to come from, and is
- * left out rather than made up. It used to come back as an N, and pressing
- * Align then aligned the Ns: a 120-base read with four of them came back with
- * nearly eighteen thousand gaps, and dragged the reads aligned alongside it
- * out of place with it. `lost` says how many there were, so it can be said.
+ * Any base an older OVEN's fold dropped -- an insertion -- has nowhere to come
+ * from when neither the source file nor SEQ is present, and is left out rather
+ * than made up. It used to come back as an N, and pressing Align then aligned
+ * the Ns: a 120-base read with four of them came back with nearly eighteen
+ * thousand gaps, and dragged the reads aligned alongside it out of place with
+ * it. `lost` says how many there were, so it can be said.
  */
 function readOrderFrom(columnOrder, readIndex) {
   if (!readIndex || !readIndex.length) return { sequence: columnOrder, lost: 0, readIndex };
@@ -430,6 +430,79 @@ function readOrderFrom(columnOrder, readIndex) {
 }
 
 /**
+ * Splice insertions that an older OVEN (<= 1.60.2) dropped during folding back
+ * into the shared MSA, using the gaps in `IDX` and the full oriented read.
+ *
+ * Files written after folding learned to keep insertions have every read index
+ * present in `IDX`, so this only runs for legacy `.sto` files when the read's
+ * source sequence (file on disk or `SEQ`) is on hand.
+ */
+function recoverFoldedInsertions(msa, k, oriented, readIndex) {
+  const refRow = msa[0].sequence;
+  const readRow = msa[k].sequence;
+  const refBases = degap(refRow);
+
+  const readAt = new Array(refBases.length).fill(GAP);
+  const placedOrder = new Array(refBases.length).fill(-1);
+  const inserted = new Map();
+  const slotOfReadPos = new Map();
+  let at = -1;
+  let baseNum = 0;
+  for (let c = 0; c < refRow.length; c++) {
+    const isRef = refRow[c] !== GAP;
+    if (isRef) at++;
+    if (readRow[c] === GAP) continue;
+    const rp = readIndex[baseNum++];
+    slotOfReadPos.set(rp, at);
+    if (isRef) {
+      readAt[at] = readRow[c];
+      placedOrder[at] = rp;
+    } else {
+      if (!inserted.has(at)) inserted.set(at, []);
+      inserted.get(at).push({ base: readRow[c], readPos: rp });
+    }
+  }
+
+  for (let p = 0; p < oriented.length;) {
+    if (slotOfReadPos.has(p)) { p++; continue; }
+    let end = p;
+    while (end + 1 < oriented.length && !slotOfReadPos.has(end + 1)) end++;
+    let slot = -1;
+    if (p > 0 && slotOfReadPos.has(p - 1)) slot = slotOfReadPos.get(p - 1);
+    else if (end + 1 < oriented.length && slotOfReadPos.has(end + 1)) slot = slotOfReadPos.get(end + 1) - 1;
+    if (!inserted.has(slot)) inserted.set(slot, []);
+    const list = inserted.get(slot);
+    for (let q = p; q <= end; q++) list.push({ base: oriented[q], readPos: q });
+    p = end + 1;
+  }
+
+  const pairRef = [];
+  const pairRead = [];
+  const nextReadIndex = [];
+  const emitSlot = (slot) => {
+    const items = inserted.get(slot);
+    if (!items) return;
+    for (const item of items) {
+      pairRef.push(GAP);
+      pairRead.push(item.base);
+      nextReadIndex.push(item.readPos);
+    }
+  };
+  emitSlot(-1);
+  for (let j = 0; j < refBases.length; j++) {
+    pairRef.push(refBases[j]);
+    pairRead.push(readAt[j]);
+    if (readAt[j] !== GAP) nextReadIndex.push(placedOrder[j]);
+    emitSlot(j);
+  }
+
+  return {
+    msa: mergeIntoShared(msa, k, pairRef.join(''), pairRead.join('')),
+    readIndex: nextReadIndex
+  };
+}
+
+/**
  * Rebuild an align()-shaped result from a saved alignment and its sources.
  *
  * `sources.reference` and each `sources.reads[i]` is the track parsed out of
@@ -443,8 +516,7 @@ function readOrderFrom(columnOrder, readIndex) {
 function rebuild(spec, sources = {}) {
   const problems = [];
   const molecule = spec.meta && spec.meta.alphabet === 'protein' ? 'protein' : 'dna';
-  const refRow = spec.reference.row;
-  const refBases = degap(refRow);
+  const refBases = degap(spec.reference.row);
   // A source that now parses as the other kind of molecule is not the file
   // this alignment was made from, whatever its letters.
   const changed = (src) => Boolean(src && src.molecule && src.molecule !== molecule);
@@ -473,8 +545,11 @@ function rebuild(spec, sources = {}) {
   }
   reference = Object.assign({}, reference, { path: spec.reference.path || null, molecule });
 
+  let msa = [{ name: spec.reference.name, sequence: spec.reference.row }]
+    .concat(spec.reads.map((r) => ({ name: r.name, sequence: r.row })));
+
   const reads = [];
-  const tracks = spec.reads.map((read, at) => {
+  const prepared = spec.reads.map((read, at) => {
     const want = degap(read.row);
     let source = (sources.reads || [])[at] || null;
     // A read the file carries itself is its own source, and is held to the
@@ -495,6 +570,11 @@ function rebuild(spec, sources = {}) {
     let readIndex = read.readIndex;
     if (source) {
       oriented = orientRead(source.sequence, read, molecule).oriented;
+      if (read.folded && readIndex && readIndex.length < oriented.length) {
+        const recovered = recoverFoldedInsertions(msa, at + 1, oriented, readIndex);
+        msa = recovered.msa;
+        readIndex = recovered.readIndex;
+      }
     } else {
       const rebuilt = readOrderFrom(want, read.readIndex);
       oriented = rebuilt.sequence;
@@ -525,8 +605,15 @@ function rebuild(spec, sources = {}) {
       missing: !source
     }));
 
+    return { read, oriented, readIndex };
+  });
+
+  const refRow = msa[0].sequence;
+  const tracks = prepared.map(({ read, oriented, readIndex }, at) => {
+    const row = msa[at + 1].sequence;
+    const want = degap(row);
     const folded = Boolean(read.folded);
-    const [referenceRow, readRow] = folded ? [refRow, read.row] : pairRows(refRow, read.row);
+    const [referenceRow, readRow] = folded ? [refRow, row] : pairRows(refRow, row);
     /*
      * A folded read with nothing deleted still carries an empty list rather
      * than nothing at all: `covered` is what says the read brought its own
@@ -561,7 +648,7 @@ function rebuild(spec, sources = {}) {
     reads,
     msa: {
       reference: refRow,
-      rows: spec.reads.map((r) => ({ name: r.name, sequence: r.row }))
+      rows: msa.slice(1)
     },
     tracks,
     problems

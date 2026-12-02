@@ -1102,18 +1102,16 @@ class AlignPanel {
        * viewer already works out. Without it, the stretch such a read never
        * reached would be drawn as coverage and the sequence missing from the
        * clone would be drawn as never sequenced -- the wrong way round.
+       *
+       * Any insertion column this read occupies (including a 5' tail before
+       * reference position 0 or before the first covered base) is included in
+       * `covered` unless already inside `deleted`, so OVE marks every inserted
+       * base as a mismatch on the track and in the minimap.
        */
-      const toColumns = (ranges) => (ranges || []).map(([from, to]) => {
-        const cols = [];
-        let at = -1;
-        for (let i = 0; i < result.msa.reference.length; i++) {
-          if (result.msa.reference[i] !== '-') at++;
-          const inside = from <= to ? (at >= from && at <= to) : (at >= from || at <= to);
-          if (at >= 0 && inside) cols.push(i);
-        }
-        return cols;
-      }).flatMap((cols) => {
-        // A range that wraps the origin comes back as two runs of columns.
+      const inRanges = (ranges, pos) => (ranges || []).some(([from, to]) => (
+        from <= to ? (pos >= from && pos <= to) : (pos >= from || pos <= to)
+      ));
+      const runsOf = (cols) => {
         const out = [];
         let start = null, prev = null;
         for (const c of cols) {
@@ -1122,7 +1120,21 @@ class AlignPanel {
         }
         if (start !== null) out.push([start, prev]);
         return out;
-      });
+      };
+      const coverageColumns = () => {
+        const covCols = [];
+        const delCols = [];
+        let at = -1;
+        for (let c = 0; c < result.msa.reference.length; c++) {
+          const isRef = result.msa.reference[c] !== '-';
+          if (isRef) at++;
+          const inDel = at >= 0 && inRanges(track.deleted, at);
+          const inCov = at >= 0 && inRanges(track.covered, at);
+          if (inDel) delCols.push(c);
+          else if (inCov || (!isRef && row.sequence[c] !== '-')) covCols.push(c);
+        }
+        return { covered: runsOf(covCols), deleted: runsOf(delCols) };
+      };
 
       /*
        * A GenBank read's own features, moved to match the row. An .ab1 has
@@ -1135,7 +1147,7 @@ class AlignPanel {
       const queryAnnotations = followAlignmentAnnotations(read.raw && read.raw.sequenceData, {
         strand: track.strand,
         readIndex: track.readIndex,
-        length: (track.columnOrderSequence || track.sequence || '').length
+        length: (track.sequence || track.columnOrderSequence || '').length
       });
 
       return {
@@ -1152,9 +1164,7 @@ class AlignPanel {
           ovenReadIndex: track.readIndex || undefined
         }),
         alignmentData: { name: read.name, sequence: row.sequence },
-        ovenCoverage: track.covered
-          ? { covered: toColumns(track.covered), deleted: toColumns(track.deleted) }
-          : undefined,
+        ovenCoverage: track.covered ? coverageColumns() : undefined,
         chromatogramData: followAlignment(read.chromatogramData, track) || undefined
       };
     });

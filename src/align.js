@@ -529,28 +529,46 @@ function readRunCount(readRow) {
  * Place a read onto reference coordinates using an alignment against the
  * doubled reference.
  *
- * @returns {{placed: Array<string|null>, covered: Array<[number, number]>,
- *            insertions: number}}
+ * @returns {{placed: Array<string|null>, inserted: Map<number, Array<{base: string, readPos: number}>>,
+ *            covered: Array<[number, number]>, deleted: Array<[number, number]>,
+ *            insertions: number, sequence: string, readIndex: number[]}}
  *   `placed[i]` is the read base sitting on reference position i, or null where
- *   the read has nothing there. `covered` is the reference the read actually
- *   reached, as inclusive ranges -- which is what tells a deletion (inside a
- *   covered stretch) apart from sequence the read never saw.
+ *   the read has nothing there. `inserted` maps slot j (-1 before base 0, or
+ *   0..refLength-1 after base j) to the read bases inserted there. `covered` is
+ *   the reference the read actually reached, as inclusive ranges -- which is
+ *   what tells a deletion (inside a covered stretch) apart from sequence the
+ *   read never saw.
  */
 function foldOntoReference(doubledRefRow, readRow, refLength) {
   const placed = new Array(refLength).fill(null);
   const order = new Array(refLength).fill(-1);
+  const inserted = new Map();
   let refPos = -1;
   let readPos = -1;
   let insertions = 0;
+  let hasPlaced = false;
 
   for (let i = 0; i < doubledRefRow.length; i++) {
     const r = doubledRefRow[i];
     const q = readRow[i];
     if (r !== '-') refPos++;
     if (q !== '-') readPos++;
-    if (refPos < 0) continue;
-    if (r === '-') { if (q !== '-') insertions++; continue; }
+    if (r === '-') {
+      if (q !== '-') {
+        insertions++;
+        // Slot -1 sits before reference base 0 (a 5' tail before the origin in
+        // copy 1 or copy 2); any other insertion sits after reference base
+        // `refPos % refLength` (including `refLength - 1`, right at the origin).
+        const slot = refPos < 0 || (!hasPlaced && refPos % refLength === refLength - 1)
+          ? -1
+          : refPos % refLength;
+        if (!inserted.has(slot)) inserted.set(slot, []);
+        inserted.get(slot).push({ base: q, readPos });
+      }
+      continue;
+    }
     if (q === '-') continue;
+    hasPlaced = true;
     const at = refPos % refLength;
     placed[at] = q;
     order[at] = readPos;
@@ -587,7 +605,7 @@ function foldOntoReference(doubledRefRow, readRow, refLength) {
   }
 
   /*
-   * The read, reordered to match the row.
+   * The read, reordered to match the row -- insertions included.
    *
    * Everything downstream -- the letters, the trace under them, the axis --
    * walks a row left to right and counts bases. A folded read breaks that: its
@@ -597,13 +615,51 @@ function foldOntoReference(doubledRefRow, readRow, refLength) {
    */
   const bases = [];
   const readIndex = [];
+  const emitInserted = (slot) => {
+    const items = inserted.get(slot);
+    if (!items) return;
+    for (const item of items) {
+      bases.push(item.base);
+      readIndex.push(item.readPos);
+    }
+  };
+  emitInserted(-1);
   for (let i = 0; i < refLength; i++) {
-    if (placed[i] === null) continue;
-    bases.push(placed[i]);
-    readIndex.push(order[i]);
+    if (placed[i] !== null) {
+      bases.push(placed[i]);
+      readIndex.push(order[i]);
+    }
+    emitInserted(i);
   }
 
-  return { placed, covered, deleted, insertions, sequence: bases.join(''), readIndex };
+  return { placed, inserted, covered, deleted, insertions, sequence: bases.join(''), readIndex };
+}
+
+/**
+ * Materialise a folded read as a single-turn pairwise alignment against the
+ * reference, carrying both its placed bases and its insertions in column order.
+ *
+ * Handing this pair to mergeIntoShared opens the insertion columns in the
+ * shared MSA while leaving every other read untouched.
+ */
+function foldToPair(fold, refSeq) {
+  const referenceRow = [];
+  const readRow = [];
+  const emitInserted = (slot) => {
+    const items = fold.inserted && fold.inserted.get(slot);
+    if (!items) return;
+    for (const item of items) {
+      referenceRow.push('-');
+      readRow.push(item.base);
+    }
+  };
+  emitInserted(-1);
+  for (let i = 0; i < refSeq.length; i++) {
+    referenceRow.push(refSeq[i]);
+    readRow.push(fold.placed[i] === null ? '-' : fold.placed[i]);
+    emitInserted(i);
+  }
+  return { referenceRow: referenceRow.join(''), readRow: readRow.join('') };
 }
 
 /**
@@ -661,12 +717,15 @@ function countDifferences(referenceRow, readRow, opts = {}) {
         : at >= from || at <= to));   // a deletion may wrap the origin
     }
     for (let i = 0; i < referenceRow.length; i++) {
-      if (!inside[i]) continue;
       const r = referenceRow[i];
       const q = readRow[i];
-      // A column the reference does not occupy belongs to some other read's
-      // insertion. Folding drops insertions, so there is nothing to score.
-      if (r === '-') continue;
+      if (r === '-') {
+        // A base this read puts where the reference has none is an insertion of
+        // its own; a gap here belongs to some other read's insertion.
+        if (q !== '-') gaps++;
+        continue;
+      }
+      if (!inside[i]) continue;
       if (q === '-') { gaps++; continue; }
       compared++;
       if (r.toUpperCase() !== q.toUpperCase()) substitutions++;
@@ -857,7 +916,7 @@ async function align(reference, reads, opts = {}) {
    * read is measured in, and doubling the reference for all of them would give
    * a read that does not cross the origin two equally good places to sit.
    */
-  const sharedReferenceRow = aligned[0].sequence;
+  let msa = aligned;
   const folded = new Array(pairs.length).fill(null);
   for (let i = 0; i < pairs.length; i++) {
     /*
@@ -934,8 +993,8 @@ async function align(reference, reads, opts = {}) {
      */
     if (foldTraversal(fold, refSeq.length) > refSeq.length) continue;
 
+    const foldPair = foldToPair(fold, refSeq);
     const candidate = Object.assign(fold, {
-      readRow: toSharedColumns(fold.placed, sharedReferenceRow),
       /*
        * MAFFT may turn the read round here even when the joint alignment did
        * not, if anchoring could not orient it. The fold's bases and its
@@ -955,38 +1014,22 @@ async function align(reference, reads, opts = {}) {
      * accounts for, so that is what is compared. Ties go to the fold, which is
      * the one that knows what it covered -- but only for a read that crosses
      * the origin or was shredded. One looked at again merely for placing badly
-     * has to be strictly better placed: folding drops a read's insertions, so
-     * on a tie a clone with a real insertion would lose it from view.
+     * has to be strictly better placed, so an ordinary read is not unnecessarily
+     * marked folded.
      */
-    const asFolded = countDifferences(sharedReferenceRow, candidate.readRow, {
+    const asFolded = countDifferences(foldPair.referenceRow, foldPair.readRow, {
       covered: fold.covered,
       deleted: fold.deleted
     });
     const gain = explains(asFolded) - explains(asIs);
-    if (gain > 0 || (gain === 0 && (wraps || dangles || scattered))) folded[i] = candidate;
+    if (gain > 0 || (gain === 0 && (wraps || dangles || scattered))) {
+      msa = mergeIntoShared(msa, i + 1, foldPair.referenceRow, foldPair.readRow);
+      folded[i] = candidate;
+    }
   }
 
-  /*
-   * Folding a read out of its dangling position can leave columns no row
-   * occupies -- the ones MAFFT opened for the overhang. Left in, the viewer
-   * draws them as a blank band, so they go.
-   */
-  let msaReference = sharedReferenceRow;
-  let msaRows = prepared.map((p, i) => (folded[i] ? folded[i].readRow : aligned[i + 1].sequence));
-  if (folded.some(Boolean)) {
-    const keep = [];
-    for (let i = 0; i < msaReference.length; i++) {
-      if (msaReference[i] !== '-' || msaRows.some((row) => row[i] !== '-')) keep.push(i);
-    }
-    if (keep.length !== msaReference.length) {
-      const pick = (row) => keep.map((i) => row[i]).join('');
-      msaReference = pick(msaReference);
-      msaRows = msaRows.map(pick);
-      for (let i = 0; i < folded.length; i++) {
-        if (folded[i]) folded[i].readRow = msaRows[i];
-      }
-    }
-  }
+  const msaReference = msa[0].sequence;
+  const msaRows = prepared.map((_, i) => msa[i + 1].sequence);
 
   return {
     reference,
@@ -1010,7 +1053,7 @@ async function align(reference, reads, opts = {}) {
       const fold = folded[i];
       const flipped = fold ? fold.flipped : pair.flipped;
       const strand = flipped ? -p.strand : p.strand;
-      const readRow = fold ? fold.readRow : pair.readRow;
+      const readRow = fold ? msaRows[i] : pair.readRow;
       const referenceRow = fold ? msaReference : pair.referenceRow;
       return {
         name: p.input.name,
@@ -1061,12 +1104,11 @@ async function align(reference, reads, opts = {}) {
  * Put one read back into the shared column space from its own pairwise
  * alignment with the reference.
  *
- * Unlike toSharedColumns, which a fold uses and which drops insertions, this
- * keeps them: the read's inserted residues go into the insertion columns
- * already between those two reference positions, and new columns -- gapped in
- * every other row -- are added if it needs more. Every other row keeps its
- * characters in the same order. The read's old placement is discarded, and
- * columns it alone occupied are dropped.
+ * Keeps the read's insertions: inserted bases or residues go into the insertion
+ * columns already between those two reference positions, and new columns --
+ * gapped in every other row -- are added if it needs more. Every other row
+ * keeps its characters in the same order. The read's old placement is
+ * discarded, and columns it alone occupied are dropped.
  *
  * @param {Array<{name: string, sequence: string}>} rows reference first
  * @param {number} k  the read's row
@@ -1226,7 +1268,7 @@ async function alignProtein(reference, reads, opts = {}) {
 
 module.exports = {
   align, alignProtein, mafftArgsFor, anchor, rotateString, rotationFor, splitPairs, countDifferences,
-  mutatedCodons, codonPositions, overhangsEnd, foldOntoReference, foldTraversal, toSharedColumns,
-  tidyStrayEnds, readBlocks, mergeIntoShared,
+  mutatedCodons, codonPositions, overhangsEnd, foldOntoReference, foldToPair, foldTraversal,
+  toSharedColumns, tidyStrayEnds, readBlocks, mergeIntoShared,
   runMafft, parseFasta, toFasta, MISSING_MAFFT, DEFAULT_K
 };

@@ -4,6 +4,18 @@ All notable changes to the "openvectoreditor" extension will be documented in th
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## 1.60.3
+
+**Insertions in reads that cross the origin are no longer dropped.** Folding a circular read
+back onto one turn used to map each base onto a single reference coordinate and discard any
+base sitting on a gap in the reference, so a real insertion in an origin-spanning read
+disappeared from the alignment, its chromatogram, and its verdict — showing as a clean match
+with skipped indices in `IDX`. Folded reads now keep their insertions as gapped columns in
+the shared alignment, count them as gaps/mismatches, highlight them in the track and minimap,
+and keep traces and axis numbering in step across the inserted bases. Reopening an older
+`.sto` file whose `IDX` skipped inserted bases recovers them into the alignment whenever the
+read's source sequence is available.
+
 ## 1.60.2
 
 **Reads dragged in from Finder keep their traces.** Finder gives VS Code a file's contents
